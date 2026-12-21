@@ -42,3 +42,19 @@ outbound network at run time.
 Human: the four mandates, the one dispatch message at the top of `room.json`, this file
 and `FACTORY.md`. Everything under `stage-N/` and every commit that touches it was made by
 the seats.
+
+## Planning material the seats never saw
+
+Before the run we kept a private planning workspace: research notes on the problem, an
+architecture draft, drafts of the mandates and the dispatch, and a `CLAUDE.md` describing
+that workspace for our own assistant sessions. None of it is part of this submission, and
+none of it reached a seat:
+
+- The seats worked in `C:/Users/1/df-run`. The planning workspace is a different directory
+  tree, so its `CLAUDE.md` could not be loaded by a seat. No `CLAUDE.md` or `AGENTS.md`
+  exists in the seats' workspace or in any folder above it.
+- The planning material is kept on separate branches with no shared history with this one.
+  Nothing from it was pasted into the room: the dispatch at the top of `room.json` is the
+  only human message.
+- `mandates/` holds the four mandates exactly as the seats ran with them. After the run we
+  revised our drafts for a future run; those revisions are not in this folder.
