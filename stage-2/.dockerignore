@@ -1,6 +1,8 @@
 *
 !app.py
 !planner.py
+!versions.py
+!dashboard.html
 __pycache__/
 data/
 tools/

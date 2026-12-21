@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DATA_DIR=/data
 
 WORKDIR /app
-COPY app.py planner.py ./
+COPY app.py planner.py versions.py dashboard.html ./
 RUN mkdir -p /data
 VOLUME ["/data"]
 
