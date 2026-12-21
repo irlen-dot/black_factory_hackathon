@@ -1,7 +1,8 @@
-"""Exposure — stage 1 HTTP service (stdlib only).
+"""Exposure — stage 2 HTTP service (stdlib only).
 
 State is derived from an append-only journal: every recorded POST is one JSON line,
 flushed and fsynced before its response is sent. Startup replays the journal.
+Packages are (ecosystem, name); versions are ordered by `versions.order`.
 """
 import hashlib
 import json
@@ -17,11 +18,20 @@ try:
 except Exception:  # pragma: no cover
     planner = None
 
+try:
+    import versions  # noqa
+except Exception:  # pragma: no cover
+    versions = None
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PKG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-VER_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
-FORMAT = "exposure/1"
-KEYED = ("releases", "advisories", "exploited", "scans", "changes", "tokens", "plans")
+PLAIN_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
+FORMAT = "exposure/2"
+FORMATS = ("exposure/1", "exposure/2")
+KEYED = ("releases", "advisories", "exploited", "scans", "changes", "tokens", "plans",
+         "yanks", "freezes")
 
 
 class ApiError(Exception):
@@ -32,6 +42,24 @@ class ApiError(Exception):
 
 def bad(msg="invalid request"):
     return ApiError(422, "validation_failed", msg)
+
+
+def _plain_order(text):
+    if not isinstance(text, str) or not PLAIN_RE.fullmatch(text):
+        raise ValueError("not a plain version")
+    a, b, c = text.split(".")
+    return (int(a), int(b), int(c))
+
+
+def vorder(eco, text):
+    """Comparable key of `text` in ecosystem `eco`; ValueError when it is not a version."""
+    if not isinstance(text, str) or len(text) > 64:
+        raise ValueError("not a version")
+    if versions is None:
+        if eco != "plain":
+            raise ValueError("no ordering for ecosystem")
+        return _plain_order(text)
+    return versions.order(eco, text)
 
 
 # ---------------------------------------------------------------- validation helpers
@@ -74,15 +102,18 @@ def need_pkg(v):
     return v
 
 
-def need_ver(v):
-    if not isinstance(v, str) or not VER_RE.fullmatch(v):
-        raise bad("invalid version")
-    return v
+def need_eco(obj):
+    eco = obj.get("ecosystem", "plain")
+    if not isinstance(eco, str) or eco not in ECOSYSTEMS:
+        raise bad("unknown ecosystem")
+    return eco
 
 
-def vkey(v):
-    a, b, c = v.split(".")
-    return (int(a), int(b), int(c))
+def need_ver(eco, v):
+    try:
+        return vorder(eco, v)
+    except ValueError:
+        raise bad("invalid %s version" % eco)
 
 
 def need_windows(v):
@@ -95,18 +126,20 @@ def need_windows(v):
     return list(v)
 
 
-def inside_range(vk, r):
-    lo, hi = r["introduced"], r["fixed"]
-    if lo is not None and vk < vkey(lo):
-        return False
-    if hi is not None and not vk < vkey(hi):
-        return False
-    return True
+def range_keys(eco, ranges):
+    out = []
+    for r in ranges:
+        lo = None if r["introduced"] is None else vorder(eco, r["introduced"])
+        hi = None if r["fixed"] is None else vorder(eco, r["fixed"])
+        out.append((lo, hi))
+    return out
 
 
-def inside(version, adv):
-    vk = vkey(version)
-    return any(inside_range(vk, r) for r in adv["ranges"])
+def inside_keys(vk, rk):
+    for lo, hi in rk:
+        if (lo is None or not vk < lo) and (hi is None or vk < hi):
+            return True
+    return False
 
 
 def fix_window(sev):
@@ -123,9 +156,9 @@ def jline(obj):
     return json.dumps(obj, separators=(",", ":")).encode("utf-8")
 
 
-class RawJSON:
-    def __init__(self, data):
-        self.data = data
+class Raw:
+    def __init__(self, data, ctype="application/json"):
+        self.data, self.ctype = data, ctype
 
 
 def canon(obj):
@@ -166,50 +199,72 @@ def validate_reset(body):
         need_windows(d["windows"])
 
 
-# ---------------------------------------------------------------- reference policy
-def reference_plan(day, slots, deps, releases, advisories, exposures, used=None):
-    """§14 starting policy. `used` (optional) holds (deployment, package) already planned."""
-    if slots <= 0:
-        return []
+# ---------------------------------------------------------------- slots and reference policy
+def slots_taken(upgrades):
+    n = 0
+    groups = set()
+    for u in upgrades:
+        if u["ecosystem"] == "plain":
+            n += 1
+        else:
+            groups.add((u["ecosystem"], u["package"], vorder(u["ecosystem"], u["version"])))
+    return n + len(groups)
+
+
+def reference_plan(day, slots, deps, releases, advisories, exposures, start=None):
+    """Stage-2 starting policy (§14 with ecosystems, slot sharing, freezes, yanks).
+    `start` is a list of upgrades already on the plan; the result extends it."""
+    plan = list(start or [])
+    used = {(u["deployment_id"], u["ecosystem"], u["package"]) for u in plan}
+    groups = {(u["ecosystem"], u["package"], vorder(u["ecosystem"], u["version"]))
+              for u in plan if u["ecosystem"] != "plain"}
+    taken = slots_taken(plan)
     depmap = {d["deployment_id"]: d for d in deps}
     rel_sorted = {}
     cands = []
     for (dep_id, adv_id), e in exposures.items():
         d = depmap.get(dep_id)
-        if d is None or (day % 7) not in d["windows"]:
+        if d is None or d.get("frozen") or (day % 7) not in d["windows"]:
             continue
         adv = advisories[adv_id]
-        pkg = adv["package"]
-        cur = d["packages"].get(pkg)
-        if cur is None:
-            continue
-        if pkg not in rel_sorted:
-            rel_sorted[pkg] = sorted(releases.get(pkg, ()), key=vkey)
-        ck = vkey(cur)
-        target = None
-        for v in rel_sorted[pkg]:
-            if vkey(v) > ck and not inside(v, adv):
-                target = v
-                break
-        if target is None:
+        pk = (adv["ecosystem"], adv["package"])
+        if pk not in d["packages"]:
             continue
         w = d["criticality"] * adv["severity"]
         if adv["exploited_day"] is not None and adv["exploited_day"] <= day:
             w *= 10
         if day > e["fix_by"]:
             w *= 5
-        cands.append((-w, dep_id, adv_id, pkg, target))
+        cands.append((-w, dep_id, adv_id))
     cands.sort()
-    out = []
-    used = set(used or ())
-    for _, dep_id, _, pkg, target in cands:
-        if len(out) >= slots:
-            break
-        if (dep_id, pkg) in used:
+    rk_cache = {}
+    for _, dep_id, adv_id in cands:
+        adv = advisories[adv_id]
+        eco, pkg = adv["ecosystem"], adv["package"]
+        if (dep_id, eco, pkg) in used:
             continue
-        used.add((dep_id, pkg))
-        out.append({"deployment_id": dep_id, "package": pkg, "version": target})
-    return out
+        d = depmap[dep_id]
+        if (eco, pkg) not in rel_sorted:
+            rel_sorted[(eco, pkg)] = sorted(((vorder(eco, t), t) for t in
+                                             releases.get((eco, pkg), ())), key=lambda x: x[0])
+        if adv_id not in rk_cache:
+            rk_cache[adv_id] = range_keys(eco, adv["ranges"])
+        rk = rk_cache[adv_id]
+        ck = vorder(eco, d["packages"][(eco, pkg)])
+        for key, text in rel_sorted[(eco, pkg)]:
+            if not ck < key or inside_keys(key, rk):
+                continue
+            cost = 0 if (eco != "plain" and (eco, pkg, key) in groups) else 1
+            if taken + cost > slots:
+                continue
+            taken += cost
+            if eco != "plain":
+                groups.add((eco, pkg, key))
+            used.add((dep_id, eco, pkg))
+            plan.append({"deployment_id": dep_id, "ecosystem": eco, "package": pkg,
+                         "version": text})
+            break
+    return plan
 
 
 # ---------------------------------------------------------------- state
@@ -221,9 +276,9 @@ class State:
         self.tokens = {}         # token -> caller id
         self.caller_token = {}   # caller id -> token
         self.used_tokens = set()
-        self.releases = {}       # pkg -> {version: day}
+        self.releases = {}       # (eco, pkg) -> {order key: {"text", "day", "yanked"}}
         self.advisories = {}
-        self.adv_by_pkg = {}
+        self.adv_by_pkg = {}     # (eco, pkg) -> [advisory ids]
         self.exposures = {}      # (dep, adv) -> exposure record
         self.exp_by_dep = {}
         self.plans = {}
@@ -258,7 +313,7 @@ class State:
             self.deployments[d["deployment_id"]] = {
                 "deployment_id": d["deployment_id"], "team_id": d["team_id"],
                 "criticality": d["criticality"], "windows": list(d["windows"]),
-                "packages": {}, "last_scan_day": None, "history": []}
+                "packages": {}, "last_scan_day": None, "history": [], "freezes": []}
             self.exp_by_dep[d["deployment_id"]] = set()
 
     def _set_token(self, caller, token):
@@ -273,12 +328,13 @@ class State:
     def dep_view(self, d):
         return {"deployment_id": d["deployment_id"], "team_id": d["team_id"],
                 "criticality": d["criticality"], "windows": list(d["windows"]),
-                "packages": [{"package": p, "version": d["packages"][p]}
-                             for p in sorted(d["packages"])],
+                "packages": [{"ecosystem": k[0], "package": k[1], "version": d["packages"][k]}
+                             for k in sorted(d["packages"])],
                 "last_scan_day": d["last_scan_day"]}
 
     def adv_view(self, a):
-        return {"advisory_id": a["advisory_id"], "package": a["package"],
+        return {"advisory_id": a["advisory_id"], "ecosystem": a["ecosystem"],
+                "package": a["package"],
                 "ranges": [dict(r) for r in a["ranges"]], "severity": a["severity"],
                 "likelihood": a["likelihood"], "published_day": a["published_day"],
                 "exploited_day": a["exploited_day"]}
@@ -286,8 +342,9 @@ class State:
     def exp_view(self, key):
         e = self.exposures[key]
         adv = self.advisories[key[1]]
-        return {"deployment_id": key[0], "advisory_id": key[1], "package": e["package"],
-                "version": e["version"], "opened_day": e["opened_day"], "fix_by": e["fix_by"],
+        return {"deployment_id": key[0], "advisory_id": key[1], "ecosystem": e["ecosystem"],
+                "package": e["package"], "version": e["version"],
+                "opened_day": e["opened_day"], "fix_by": e["fix_by"],
                 "exploited": adv["exploited_day"] is not None,
                 "overdue": self.day > e["fix_by"]}
 
@@ -301,12 +358,16 @@ class State:
             w *= 5
         return w
 
+    @staticmethod
+    def frozen(d, day):
+        return any(f <= day <= u for f, u in d["freezes"])
+
     # ---- exposure maintenance
     def _open(self, dep_id, adv_id, version, day):
         adv = self.advisories[adv_id]
         self.exposures[(dep_id, adv_id)] = {
-            "package": adv["package"], "version": version, "opened_day": day,
-            "fix_by": day + fix_window(adv["severity"])}
+            "ecosystem": adv["ecosystem"], "package": adv["package"], "version": version,
+            "opened_day": day, "fix_by": day + fix_window(adv["severity"])}
         self.exp_by_dep[dep_id].add(adv_id)
 
     def refresh_dep(self, dep_id, day):
@@ -314,15 +375,20 @@ class State:
         cur = self.exp_by_dep[dep_id]
         for adv_id in list(cur):
             adv = self.advisories[adv_id]
-            v = d["packages"].get(adv["package"])
-            if v is None or not inside(v, adv):
+            pk = (adv["ecosystem"], adv["package"])
+            v = d["packages"].get(pk)
+            if v is None or not inside_keys(vorder(pk[0], v), adv["rk"]):
                 del self.exposures[(dep_id, adv_id)]
                 cur.discard(adv_id)
             else:
                 self.exposures[(dep_id, adv_id)]["version"] = v
-        for pkg, v in d["packages"].items():
-            for adv_id in self.adv_by_pkg.get(pkg, ()):
-                if adv_id not in cur and inside(v, self.advisories[adv_id]):
+        for pk, v in d["packages"].items():
+            advs = self.adv_by_pkg.get(pk)
+            if not advs:
+                continue
+            vk = vorder(pk[0], v)
+            for adv_id in advs:
+                if adv_id not in cur and inside_keys(vk, self.advisories[adv_id]["rk"]):
                     self._open(dep_id, adv_id, v, day)
 
     # ---- request execution (after token/permission/path/body/idempotency checks)
@@ -336,26 +402,52 @@ class State:
         return status, resp
 
     def do_releases(self, caller, pid, body, day, stored):
+        eco = body.get("ecosystem", "plain")
         pkg, ver = body["package"], body["version"]
-        if ver in self.releases.get(pkg, {}):
+        key = vorder(eco, ver)
+        rels = self.releases.get((eco, pkg), {})
+        if key in rels:
             raise ApiError(409, "already_released", "already released")
-        self.releases.setdefault(pkg, {})[ver] = day
-        return 201, {"release": {"package": pkg, "version": ver, "day": day}}
+        self.releases.setdefault((eco, pkg), {})[key] = {"text": ver, "day": day,
+                                                         "yanked": None}
+        return 201, {"release": {"ecosystem": eco, "package": pkg, "version": ver, "day": day}}
+
+    def do_yanks(self, caller, pid, body, day, stored):
+        eco = body.get("ecosystem", "plain")
+        pkg = body["package"]
+        rel = self.releases.get((eco, pkg), {}).get(vorder(eco, body["version"]))
+        if rel is None:
+            raise ApiError(409, "unknown_release", "not released")
+        if rel["yanked"] is not None:
+            raise ApiError(409, "already_yanked", "already yanked")
+        rel["yanked"] = day
+        return 200, {"yank": {"ecosystem": eco, "package": pkg, "version": rel["text"],
+                              "day": day}}
+
+    def do_freezes(self, caller, pid, body, day, stored):
+        d = self.deployments.get(body["deployment_id"])
+        if d is None or (caller != "ops" and d["team_id"] != caller[5:]):
+            raise ApiError(404, "not_found", "unknown deployment")
+        d["freezes"].append((body["from"], body["until"]))
+        return 201, {"freeze": {"deployment_id": body["deployment_id"], "from": body["from"],
+                                "until": body["until"], "day": day}}
 
     def do_advisories(self, caller, pid, body, day, stored):
         aid = body["advisory_id"]
         if aid in self.advisories:
             raise ApiError(409, "already_exists", "advisory exists")
-        adv = {"advisory_id": aid, "package": body["package"],
-               "ranges": [{"introduced": r["introduced"], "fixed": r["fixed"]}
-                          for r in body["ranges"]],
+        eco = body.get("ecosystem", "plain")
+        ranges = [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in body["ranges"]]
+        adv = {"advisory_id": aid, "ecosystem": eco, "package": body["package"],
+               "ranges": ranges, "rk": range_keys(eco, ranges),
                "severity": body["severity"], "likelihood": body["likelihood"],
                "published_day": day, "exploited_day": None}
         self.advisories[aid] = adv
-        self.adv_by_pkg.setdefault(adv["package"], []).append(aid)
+        pk = (eco, adv["package"])
+        self.adv_by_pkg.setdefault(pk, []).append(aid)
         for dep_id, d in self.deployments.items():
-            v = d["packages"].get(adv["package"])
-            if v is not None and inside(v, adv):
+            v = d["packages"].get(pk)
+            if v is not None and inside_keys(vorder(eco, v), adv["rk"]):
                 self._open(dep_id, aid, v, day)
         return 201, {"advisory": self.adv_view(adv)}
 
@@ -368,11 +460,13 @@ class State:
 
     def do_scans(self, caller, dep_id, body, day, stored):
         for p in body["packages"]:
-            if p["version"] not in self.releases.get(p["package"], {}):
+            eco = p.get("ecosystem", "plain")
+            if vorder(eco, p["version"]) not in self.releases.get((eco, p["package"]), {}):
                 raise ApiError(409, "unknown_release",
-                               "%s %s is not released" % (p["package"], p["version"]))
+                               "%s %s %s is not released" % (eco, p["package"], p["version"]))
         d = self.deployments[dep_id]
-        d["packages"] = {p["package"]: p["version"] for p in body["packages"]}
+        d["packages"] = {(p.get("ecosystem", "plain"), p["package"]): p["version"]
+                         for p in body["packages"]}
         d["last_scan_day"] = day
         self.refresh_dep(dep_id, day)
         return 200, {"deployment": self.dep_view(d)}
@@ -412,25 +506,32 @@ class State:
             upgrades = stored["plan"]["upgrades"]
         else:
             upgrades = self.compute_plan(day, slots)
-        plan = {"day": day, "slots": slots, "upgrades": upgrades}
-        self.plans[day] = plan
+        self.plans[day] = {"day": day, "slots": slots, "upgrades": upgrades}
         return 201, {"plan": {"day": day, "slots": slots,
                               "upgrades": [dict(u) for u in upgrades]}}
 
-    def compute_plan(self, day, slots):
+    def plan_inputs(self, day):
         deps = [{"deployment_id": d["deployment_id"], "criticality": d["criticality"],
-                 "windows": list(d["windows"]), "packages": dict(d["packages"])}
+                 "windows": list(d["windows"]), "frozen": self.frozen(d, day),
+                 "packages": dict(d["packages"])}
                 for d in self.deployments.values()]
-        releases = {p: list(vs) for p, vs in self.releases.items()}
-        advs = {a: {"package": x["package"], "ranges": [dict(r) for r in x["ranges"]],
+        releases = {pk: [r["text"] for r in rs.values() if r["yanked"] is None]
+                    for pk, rs in self.releases.items()}
+        advs = {a: {"ecosystem": x["ecosystem"], "package": x["package"],
+                    "ranges": [dict(r) for r in x["ranges"]],
                     "severity": x["severity"], "likelihood": x["likelihood"],
                     "exploited_day": x["exploited_day"]}
                 for a, x in self.advisories.items()}
-        exps = {k: {"package": e["package"], "version": e["version"],
-                    "opened_day": e["opened_day"], "fix_by": e["fix_by"]}
+        exps = {k: {"ecosystem": e["ecosystem"], "package": e["package"],
+                    "version": e["version"], "opened_day": e["opened_day"],
+                    "fix_by": e["fix_by"]}
                 for k, e in self.exposures.items()}
+        return deps, releases, advs, exps
+
+    def compute_plan(self, day, slots):
+        deps, releases, advs, exps = self.plan_inputs(day)
         upgrades = None
-        if planner is not None and os.environ.get("PLAN_POLICY") != "reference":
+        if planner is not None:
             try:
                 got = planner.make_plan(day, slots, deps, releases, advs, exps)
                 upgrades = self.check_plan(day, slots, got)
@@ -438,38 +539,34 @@ class State:
                 sys.stderr.write("planner failed: %r\n" % (exc,))
                 upgrades = None
         if upgrades is None:
-            if planner is not None and os.environ.get("PLAN_POLICY") == "reference":
-                try:
-                    got = planner.make_plan(day, slots, deps, releases, advs, exps)
-                    upgrades = self.check_plan(day, slots, got)
-                except Exception:
-                    upgrades = None
-            if upgrades is None:
-                upgrades = reference_plan(day, slots, deps, releases, advs, exps)
-        # rule 4: fill unused slots with any further closing upgrade
-        if len(upgrades) < slots:
-            used = {(u["deployment_id"], u["package"]) for u in upgrades}
-            upgrades = upgrades + reference_plan(day, slots - len(upgrades), deps, releases,
-                                                 advs, exps, used)
-        return upgrades
+            return reference_plan(day, slots, deps, releases, advs, exps)
+        # rule 4: extend with any further closing upgrade that fits the slots left
+        return reference_plan(day, slots, deps, releases, advs, exps, start=upgrades)
 
     def check_plan(self, day, slots, got):
-        if not isinstance(got, list) or len(got) > slots:
+        if not isinstance(got, list):
             raise ValueError("bad plan shape")
         seen = set()
         out = []
         for u in got:
-            dep_id, pkg, ver = u["deployment_id"], u["package"], u["version"]
+            dep_id, eco, pkg, ver = (u["deployment_id"], u["ecosystem"], u["package"],
+                                     u["version"])
             d = self.deployments[dep_id]
-            if (day % 7) not in d["windows"]:
-                raise ValueError("not in window")
-            cur = d["packages"].get(pkg)
-            if cur is None or ver not in self.releases.get(pkg, {}) or vkey(ver) <= vkey(cur):
+            if (day % 7) not in d["windows"] or self.frozen(d, day):
+                raise ValueError("deployment not plannable")
+            cur = d["packages"].get((eco, pkg))
+            key = vorder(eco, ver)
+            rel = self.releases.get((eco, pkg), {}).get(key)
+            if cur is None or rel is None or rel["yanked"] is not None \
+                    or not vorder(eco, cur) < key:
                 raise ValueError("bad upgrade")
-            if (dep_id, pkg) in seen:
+            if (dep_id, eco, pkg) in seen:
                 raise ValueError("duplicate upgrade")
-            seen.add((dep_id, pkg))
-            out.append({"deployment_id": dep_id, "package": pkg, "version": ver})
+            seen.add((dep_id, eco, pkg))
+            out.append({"deployment_id": dep_id, "ecosystem": eco, "package": pkg,
+                        "version": rel["text"]})
+        if slots_taken(out) > slots:
+            raise ValueError("too many slots")
         return out
 
     def summary(self):
@@ -489,21 +586,34 @@ class State:
 # ---------------------------------------------------------------- body validation per kind
 def validate_body(kind, body):
     if kind == "releases":
-        need_obj(body, ("package", "version", "day"))
-        need_pkg(body["package"]); need_ver(body["version"]); need_day(body)
+        need_obj(body, ("package", "version", "day"), ("ecosystem",))
+        eco = need_eco(body)
+        need_pkg(body["package"]); need_ver(eco, body["version"]); need_day(body)
+    elif kind == "yanks":
+        need_obj(body, ("package", "version", "day"), ("ecosystem",))
+        eco = need_eco(body)
+        need_pkg(body["package"]); need_ver(eco, body["version"]); need_day(body)
+    elif kind == "freezes":
+        need_obj(body, ("deployment_id", "from", "until", "day"))
+        need_id(body["deployment_id"], "deployment_id")
+        day = need_day(body)
+        need_int(body["from"], day, None, "from")
+        need_int(body["until"], body["from"], None, "until")
     elif kind == "advisories":
-        need_obj(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+        need_obj(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"),
+                 ("ecosystem",))
+        eco = need_eco(body)
         need_id(body["advisory_id"], "advisory_id"); need_pkg(body["package"])
         rs = body["ranges"]
         if not isinstance(rs, list) or not 1 <= len(rs) <= 10:
             raise bad("ranges must hold 1 to 10 ranges")
         for r in rs:
             need_obj(r, ("introduced", "fixed"))
+            keys = {}
             for k in ("introduced", "fixed"):
                 if r[k] is not None:
-                    need_ver(r[k])
-            if r["introduced"] is not None and r["fixed"] is not None \
-                    and not vkey(r["introduced"]) < vkey(r["fixed"]):
+                    keys[k] = need_ver(eco, r[k])
+            if len(keys) == 2 and not keys["introduced"] < keys["fixed"]:
                 raise bad("introduced must be older than fixed")
         need_int(body["severity"], 0, 100, "severity")
         need_int(body["likelihood"], 0, 1000, "likelihood")
@@ -517,11 +627,12 @@ def validate_body(kind, body):
             raise bad("packages must be a list")
         seen = set()
         for p in ps:
-            need_obj(p, ("package", "version"))
-            need_pkg(p["package"]); need_ver(p["version"])
-            if p["package"] in seen:
+            need_obj(p, ("package", "version"), ("ecosystem",))
+            eco = need_eco(p)
+            need_pkg(p["package"]); need_ver(eco, p["version"])
+            if (eco, p["package"]) in seen:
                 raise bad("package listed twice")
-            seen.add(p["package"])
+            seen.add((eco, p["package"]))
     elif kind == "changes":
         need_obj(body, ("day",), ("criticality", "windows")); need_day(body)
         if "criticality" not in body and "windows" not in body:
@@ -546,8 +657,14 @@ def validate_body(kind, body):
         need_int(body["slots"], 0, 1000, "slots")
 
 
-ROLE_FOR = {"releases": "feed", "advisories": "feed", "exploited": "feed",
+ROLE_FOR = {"releases": "feed", "advisories": "feed", "exploited": "feed", "yanks": "feed",
             "scans": "scanner", "changes": "ops", "tokens": "ops", "plans": "ops"}
+
+
+def allowed(kind, caller):
+    if kind == "freezes":
+        return caller == "ops" or caller.startswith("team:")
+    return caller == ROLE_FOR[kind]
 
 
 def parse_json(raw):
@@ -614,9 +731,9 @@ class Service:
             self.fh = None
         tmp = self.path + ".tmp"
         with open(tmp, "wb") as f:
-            f.write((json.dumps({"reset": reset}, separators=(",", ":")) + "\n").encode())
+            f.write(jline({"reset": reset}) + b"\n")
             for e in entries:
-                f.write((json.dumps(e, separators=(",", ":")) + "\n").encode("utf-8"))
+                f.write(jline(e) + b"\n")
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.path)
@@ -640,13 +757,13 @@ class Service:
     def export(self):
         st = self.state
         digest = st.hasher.copy().hexdigest()
-        return RawJSON(b"".join((b'{"format":"', FORMAT.encode(), b'","digest":"',
-                                 digest.encode(), b'","reset":', st.reset_line,
-                                 b',"journal":[', b",".join(st.lines), b"]}")))
+        return Raw(b"".join((b'{"format":"', FORMAT.encode(), b'","digest":"',
+                             digest.encode(), b'","reset":', st.reset_line,
+                             b',"journal":[', b",".join(st.lines), b"]}")))
 
     def import_(self, doc):
         if not isinstance(doc, dict) or set(doc) != {"format", "reset", "journal", "digest"} \
-                or doc["format"] != FORMAT or not isinstance(doc["journal"], list):
+                or doc["format"] not in FORMATS or not isinstance(doc["journal"], list):
             raise bad("not an export of this service")
         h = hashlib.sha256(jline(doc["reset"]) + b"\n")
         for e in doc["journal"]:
@@ -687,6 +804,8 @@ class Service:
 
 
 def build_state(reset, entries, strict=False):
+    """Replay a journal. Stored responses are kept verbatim for retries (including those
+    a stage-1 service gave); statuses must replay identically."""
     st = State()
     if reset is not None:
         if strict:
@@ -702,9 +821,9 @@ def build_state(reset, entries, strict=False):
             validate_body(e["kind"], e["body"])
         status, resp = e["status"], e["response"]
         if status in (200, 201):
-            got_status, got = st.execute(e["caller"], e["kind"], e["pid"], e["body"],
-                                         stored=resp if e["kind"] == "plans" else None)
-            if strict and (got_status != status or canon(got) != canon(resp)):
+            got_status, _ = st.execute(e["caller"], e["kind"], e["pid"], e["body"],
+                                       stored=resp if e["kind"] == "plans" else None)
+            if strict and got_status != status:
                 raise bad("journal does not replay")
         elif strict:
             try:
@@ -728,21 +847,22 @@ SERVICE = None
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "exposure/1"
+    server_version = "exposure/2"
 
     def log_message(self, *a):
         pass
 
     def send_json(self, status, obj=None):
+        ctype = "application/json"
         if obj is None:
             data = b""
-        elif isinstance(obj, RawJSON):
-            data = obj.data
+        elif isinstance(obj, Raw):
+            data, ctype = obj.data, obj.ctype
         else:
             data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         if obj is not None:
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if data:
@@ -772,7 +892,7 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch("PATCH")
 
     def dispatch(self, method):
-        raw = self.read_body() if method != "GET" else (self.read_body() or b"")
+        raw = self.read_body()
         try:
             status, obj = self.route(method, raw)
         except ApiError as e:
@@ -799,6 +919,12 @@ class Handler(BaseHTTPRequestHandler):
         svc = SERVICE
         if method == "GET" and parts == ["health"]:
             return 200, {"status": "ok"}
+        if method == "GET" and parts == ["dashboard"]:
+            try:
+                with open(os.path.join(HERE, "dashboard.html"), "rb") as f:
+                    return 200, Raw(f.read(), "text/html; charset=utf-8")
+            except OSError:
+                raise ApiError(404, "not_found", "dashboard not installed")
         if parts[:1] == ["_test"] and len(parts) == 2:
             with svc.lock:
                 if method == "POST" and parts[1] == "reset":
@@ -813,7 +939,8 @@ class Handler(BaseHTTPRequestHandler):
 
         kind = pid = None
         if method == "POST":
-            if parts in (["releases"], ["advisories"], ["tokens"], ["plans"]):
+            if parts in (["releases"], ["advisories"], ["tokens"], ["plans"], ["yanks"],
+                         ["freezes"]):
                 kind = parts[0]
             elif len(parts) == 3 and parts[0] == "advisories" and parts[2] == "exploited":
                 kind, pid = "exploited", parts[1]
@@ -841,7 +968,7 @@ class Handler(BaseHTTPRequestHandler):
         with svc.lock:
             st = svc.state
             c = self.caller(svc)
-            if c != ROLE_FOR[kind]:
+            if not allowed(kind, c):
                 raise ApiError(403, "forbidden", "not allowed")
             if kind == "exploited" and pid not in st.advisories:
                 raise ApiError(404, "not_found", "unknown advisory")
@@ -888,11 +1015,6 @@ class Handler(BaseHTTPRequestHandler):
                     raise bad("repeated query parameter %s" % k)
                 q[k] = v
             team = None if c == "ops" else c[5:]
-            dep_filter = q.get("deployment_id")
-            if dep_filter is not None:
-                d = st.deployments.get(dep_filter)
-                if d is None or (team is not None and d["team_id"] != team):
-                    raise ApiError(404, "not_found", "unknown deployment")
             limit = 100
             if "limit" in q:
                 s = q["limit"]
@@ -905,6 +1027,14 @@ class Handler(BaseHTTPRequestHandler):
                 if len(a) != 2 or not ID_RE.fullmatch(a[0]) or not ID_RE.fullmatch(a[1]):
                     raise bad("after must be <deployment_id>/<advisory_id>")
                 after = (a[0], a[1])
+            eco = q.get("ecosystem")
+            if eco is not None and eco not in ECOSYSTEMS:
+                raise bad("unknown ecosystem")
+            dep_filter = q.get("deployment_id")
+            if dep_filter is not None:
+                d = st.deployments.get(dep_filter)
+                if d is None or (team is not None and d["team_id"] != team):
+                    raise ApiError(404, "not_found", "unknown deployment")
             keys = []
             if dep_filter is not None:
                 keys = [(dep_filter, a) for a in st.exp_by_dep[dep_filter]]
@@ -912,6 +1042,8 @@ class Handler(BaseHTTPRequestHandler):
                 for dep_id, advs in st.exp_by_dep.items():
                     if advs and (team is None or st.deployments[dep_id]["team_id"] == team):
                         keys.extend((dep_id, a) for a in advs)
+            if eco is not None:
+                keys = [k for k in keys if st.exposures[k]["ecosystem"] == eco]
             keys.sort()
             if after is not None:
                 keys = [k for k in keys if k > after]
@@ -928,8 +1060,7 @@ class Server(ThreadingHTTPServer):
 
 def main():
     global SERVICE
-    here = os.path.dirname(os.path.abspath(__file__))
-    data_dir = os.environ.get("DATA_DIR") or os.path.join(here, "data")
+    data_dir = os.environ.get("DATA_DIR") or os.path.join(HERE, "data")
     SERVICE = Service(data_dir)
     port = int(os.environ.get("PORT", "8080"))
     srv = Server(("0.0.0.0", port), Handler)
