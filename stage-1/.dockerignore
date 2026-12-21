@@ -1,3 +1,6 @@
 *
 !app.py
 !planner.py
+__pycache__/
+data/
+tools/
