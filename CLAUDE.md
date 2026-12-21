@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this directory is
 
-A planning workspace for the Dark Factory Hackathon (Starfield Labs + BAND, Exposure track). It holds no code yet: only `patch-triage-research.html` (a self-contained research briefing on patch prioritisation, with planner ideas mapped to the challenge) and scratch files. There is nothing to build, lint or test here.
+A planning workspace for the Dark Factory Hackathon (Starfield Labs + BAND, Exposure track). It holds no code: `patch-triage-research.html` (a self-contained research briefing on patch prioritisation, with planner ideas mapped to the challenge), `factory-architecture.html` (the draft factory architecture) and `factory-drafts/` (draft seat mandates and the dispatch, to be copied out before the run). There is nothing to build, lint or test here.
 
 Submission deadline: Mon 21 Dec 2026, 17:00 UTC.
 
