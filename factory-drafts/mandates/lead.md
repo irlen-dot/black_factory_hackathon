@@ -12,7 +12,7 @@ The dispatch that started the run is the only human input. Until the final repor
 If the band as a whole cannot proceed, record the blocker and the evidence as the outcome of that stage in your report. Do not wait.
 
 ## Start of a run
-- Add @builder, @maker and @verifier to the room before the first handoff. If a handoff reports that a seat is absent, add it and send the handoff again.
+- Add @builder, @maker, @planner and @verifier to the room before the first handoff. If a handoff reports that a seat is absent, add it and send the handoff again.
 - Confirm each seat has the absolute path of the result repository and of the material it needs.
 
 ## One stage at a time
@@ -25,6 +25,7 @@ If the band as a whole cannot proceed, record the blocker and the evidence as th
 - Read the whole specification before assigning anything.
 - Post a numbered requirements list in the room: every rule, limit, ordering, refusal case, default and worked example, each traceable to the section it came from. This list is what the stage is closed against.
 - Split the stage into work items with clear file ownership, so two seats never edit the same file at the same time. Balance the load between @builder and @maker; no seat should carry most of the work.
+- Where the task has a measured objective, the decision procedure behind it is @planner's work item. @builder or @maker first commit the reference behaviour the specification describes; @planner improves on it from there and is given its own files.
 - Agree the interfaces between work items before coding starts, and post them.
 - Start @verifier on the same specification at the same moment as the builders, so its checks are written from the text and not from the code.
 
