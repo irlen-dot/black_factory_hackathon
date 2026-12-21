@@ -671,9 +671,9 @@ class State:
             except Exception as exc:  # fall back to the reference policy
                 sys.stderr.write("planner failed: %r\n" % (exc,))
                 upgrades = None
-        if upgrades is None:
-            upgrades = []
-        # rule 4: extend with further closing single upgrades that fit and keep rule 3
+        if upgrades is not None:
+            return upgrades  # checked by check_plan; the planner does the exact rule-4 fill
+        # fallback: closing single upgrades that fit the slots and keep rule 3
         return reference_plan(day, slots, deps, releases, advs, exps, start=upgrades,
                               ok=self.dep_ok)
 
