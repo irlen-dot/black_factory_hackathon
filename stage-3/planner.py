@@ -266,6 +266,7 @@ class _Plan3:
             self.req[key] = m
         self.plan, self.done, self.groups, self.taken = [], set(), set(), 0
         self.moved = {}
+        self.dep_ver, self.group_ver = {}, {}
 
     def needs(self, key, v):
         m = self.req.get(key)
@@ -308,11 +309,19 @@ class _Plan3:
     def fits(self, dep_id, extra):
         return self.taken + self.cost(extra) <= self.slots and self.broken(dep_id, extra) is None
 
+    def stamp(self, dep_id):
+        """Changes when what dep_id may add can grow: its own upgrades, or a new shared
+        version of one of its packages. Slots only shrink otherwise."""
+        return (self.dep_ver.get(dep_id, 0),
+                sum(self.group_ver.get(k, 0) for k in self.deps[dep_id]["packages"]))
+
     def add(self, dep_id, extra):
+        self.dep_ver[dep_id] = self.dep_ver.get(dep_id, 0) + 1
         self.taken += self.cost(extra)
         for key, v in sorted(extra.items()):
             if key[0] != "plain":
                 self.groups.add((key, order(key[0], v)))
+                self.group_ver[key] = self.group_ver.get(key, 0) + 1
             self.done.add((dep_id, key))
             self.moved.setdefault(dep_id, {})[key] = v
             self.plan.append({"deployment_id": dep_id, "ecosystem": key[0], "package": key[1],
@@ -367,12 +376,15 @@ class _Plan3:
         return None
 
     def fewest_set(self, dep_id, key, targets):
-        n = len(self.deps[dep_id]["packages"])
-        for limit in range(1, n + 1):
+        first = self.find_set(dep_id, key, targets)
+        if first is None:          # no set at all: skip the deepening searches
+            return None
+        n = len(first)
+        for limit in range(1, n):
             found = self.find_set(dep_id, key, targets, limit)
             if found:
                 return found
-        return None
+        return first
 
     def listed(self):
         out = []
@@ -391,27 +403,38 @@ class _Plan3:
 
     def reference_fill(self):
         listed = self.listed()
+        tried, set_failed = {}, {}
         while True:
             added = False
             for _, dep_id, adv_id, key, closers in listed:
                 if (dep_id, key) in self.done:
                     continue
+                st = (self.dep_ver.get(dep_id, 0), self.group_ver.get(key, 0))
+                if tried.get((dep_id, adv_id)) == st:
+                    continue
+                ok = False
                 for v in closers:
                     if self.fits(dep_id, {key: v}):
                         self.add(dep_id, {key: v})
-                        added = True
+                        added = ok = True
                         break
+                if not ok:
+                    tried[(dep_id, adv_id)] = st
             if added:
                 continue
             found = False
             for _, dep_id, adv_id, key, closers in listed:
                 if (dep_id, key) in self.done:
                     continue
+                st = self.stamp(dep_id)
+                if set_failed.get((dep_id, adv_id)) == st:
+                    continue
                 s = self.fewest_set(dep_id, key, closers)
                 if s:
                     self.add(dep_id, s)
                     found = True
                     break
+                set_failed[(dep_id, adv_id)] = st
             if not found:
                 return self.plan
 
