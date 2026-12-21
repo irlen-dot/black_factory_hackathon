@@ -1,0 +1,24 @@
+{
+  "workspace": "C:\\Users\\1\\df-run\\band-work\\result",
+  "sessions": 4,
+  "models": {
+    "claude-fable-5-2": {
+      "input": 442,
+      "cache_write": 601268,
+      "cache_read": 36819420,
+      "output": 216254,
+      "first": "2026-12-21T15:23:18.209Z",
+      "last": "2026-12-21T16:11:43.868Z",
+      "sessions": 2
+    },
+    "claude-opus-5-5": {
+      "input": 470,
+      "cache_write": 544574,
+      "cache_read": 32985775,
+      "output": 185411,
+      "first": "2026-12-21T15:25:16.958Z",
+      "last": "2026-12-21T16:11:16.828Z",
+      "sessions": 2
+    }
+  }
+}
