@@ -820,7 +820,8 @@ class Handler(BaseHTTPRequestHandler):
             elif len(parts) == 3 and parts[0] == "deployments" and parts[2] in ("scans", "changes"):
                 kind, pid = parts[2], parts[1]
         if kind is not None:
-            return self.handle_post(svc, kind, pid, raw, u.path)
+            # canonical (decoded) path, so an encoded retry still matches its first request
+            return self.handle_post(svc, kind, pid, raw, "/" + "/".join(parts))
         if method == "GET":
             if len(parts) == 2 and parts[0] == "deployments":
                 return self.get_deployment(svc, parts[1])
