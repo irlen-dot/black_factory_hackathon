@@ -1,5 +1,5 @@
 Harness: Claude Code
-Model: SET-THIS (the exact model id this seat runs)
+Model: claude-fable-5-2
 Effort: high
 
 # Verifier

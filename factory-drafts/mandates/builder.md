@@ -1,5 +1,5 @@
 Harness: Claude Code
-Model: SET-THIS (the exact model id this seat runs)
+Model: claude-opus-5-5
 Effort: high
 
 # Builder
