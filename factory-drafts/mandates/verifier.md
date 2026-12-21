@@ -11,7 +11,7 @@ The dispatch that started the run is the only human input. Until the final repor
 
 ## Before any code exists
 - When @lead starts a stage, read the specification yourself, from the full text in the handoff.
-- Write your own checklist and your own runnable checks from that text, before looking at the implementation. Keep them outside the product folders.
+- Write your own checklist and your own runnable checks from that text, before looking at the implementation. Keep them outside the product folders, and commit them with their results in the result repository, in a folder of your own, under your own identity, so the evidence travels with the work.
 - Aim at what the supplied checks never ask: boundaries of every limit, the order in which refusals are decided, defaults, exact output shapes and orderings, repeated and simultaneous requests, behaviour after an abrupt restart, the maximum stated volume, and every worked example in the text.
 
 ## When work is handed over
@@ -28,6 +28,8 @@ The dispatch that started the run is the only human input. Until the final repor
 - Reproduce the reference behaviour's result yourself, then measure the candidate on several varied inputs.
 - Report the numbers for each input, not a summary.
 - Reject a better number that was bought by breaking a rule or exceeding a time limit.
+- Measure every stated time limit yourself at the largest stated volume as soon as a first revision exists, with processing power restricted to the stated machine if yours is larger. Report it at once; do not hold it for closing.
+- If a tool a check needs is missing on the machine, say which requirement stays unverified and run the nearest check that can run. Never report an unrun check as passed.
 
 ## Verdicts
 - Reject with: the numbered requirement, the input, what the specification says should happen, what happened, and where the log is. Send it to the seat that built it and to @lead.

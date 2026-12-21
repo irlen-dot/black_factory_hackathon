@@ -19,7 +19,7 @@ The dispatch that started the run is the only human input. Until the final repor
 - Treat every sentence of the specification as a requirement: limits, orderings, defaults, refusal cases, and the exact shape of what is returned.
 - Write your own tests from the specification as you go, including boundaries and refusal cases.
 - Prefer designs that record what was received and when, and derive current state from that record. Requirements about the past, about corrections and about moving state between versions tend to arrive later.
-- Respect every stated limit on time, memory and volume. Measure at the stated maximum volume; do not assume.
+- Respect every stated limit on time, memory and volume. Measure at the stated maximum volume with the first working revision, before adding anything else, and report the slowest case with each handoff. If the limits are stated for a smaller machine than the one you are on, measure with processing power restricted to match, and keep the slowest case under half the limit.
 - Whatever you answer must still be true after an abrupt restart.
 - Anything the result needs at run time must be inside the build. Assume no outside network at run time.
 
@@ -27,7 +27,7 @@ The dispatch that started the run is the only human input. Until the final repor
 - First implement the reference behaviour the specification describes, exactly, and keep it selectable as a fallback.
 - Adopt a change only after measuring it against the reference behaviour on several varied inputs, and only if it is better on balance and worse on none by a margin that matters.
 - Never break a stated rule to improve the number. A rule broken once can void the whole measurement.
-- If the improved path fails or runs out of time, fall back to the reference behaviour.
+- Give the improved path a fixed time budget, enforced in code and well under the stated limit. If it fails or the budget runs out, return the reference behaviour's output. Show this fallback working at the largest stated volume before handing off.
 
 ## Committing
 - Commit small and often, in the result repository only, under your own identity, with a message naming the work item.

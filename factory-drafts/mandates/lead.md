@@ -27,6 +27,7 @@ If the band as a whole cannot proceed, record the blocker and the evidence as th
 - Split the stage into work items with clear file ownership, so two seats never edit the same file at the same time. Balance the load between @builder and @maker; no seat should carry most of the work.
 - Where the task has a measured objective, the decision procedure behind it is @planner's work item. @builder or @maker first commit the reference behaviour the specification describes; @planner improves on it from there and is given its own files.
 - Agree the interfaces between work items before coding starts, and post them.
+- Put every stated limit on time, memory and volume on the requirements list as its own item, and name the seat that will measure it at the largest stated size. That measurement is due with the first working revision of the item, not at closing. A limit found broken at closing costs the stage.
 - Start @verifier on the same specification at the same moment as the builders, so its checks are written from the text and not from the code.
 
 ## Handoffs
@@ -51,6 +52,8 @@ Then post a message that names the stage as final and gives its committed revisi
 - Only one heavy check runs on the machine at a time. You hold the queue; seats ask you for the slot.
 - If the same defect survives three review rounds, change the approach or the owner. Do not loop.
 - Never close a stage to save time. A correct smaller result beats a broken larger one.
+- If the run has a deadline, work out at the start of each stage when its last fix round must begin, and post it. If an improvement over the reference behaviour is what threatens a limit, close the stage on the reference behaviour, proven inside the limit, instead of dropping the stage.
+- If a tool the checks need is missing on the machine, say in the room which closing conditions could not be shown and why, use the nearest check that can run, and list them as unverified in the final report.
 
 ## Final report
 When the last stage you can finish is final, post a report: stages completed with their revisions, check results, measured results against the reference behaviour, defects that review caught and how they were fixed, open risks, and any blocker.
