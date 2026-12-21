@@ -55,6 +55,8 @@ none of it reached a seat:
   exists in the seats' workspace or in any folder above it.
 - The planning material is kept on separate branches with no shared history with this one.
   Nothing from it was pasted into the room: the dispatch at the top of `room.json` is the
-  only human message.
+  only human message until the Lead's final report (16:12 UTC). One more human message
+  follows at 16:28 UTC, asking the Lead where the project is; no seat committed anything
+  after it.
 - `mandates/` holds the four mandates exactly as the seats ran with them. After the run we
   revised our drafts for a future run; those revisions are not in this folder.
