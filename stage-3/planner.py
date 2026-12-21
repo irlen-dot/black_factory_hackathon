@@ -240,12 +240,207 @@ def greedy_plan(day, slots, deployments, releases, advisories, exposures):
     return plan
 
 
-def make_plan(day, slots, deployments, releases, advisories, exposures):
-    """The day's upgrades (stage 2). See the module docstring for the policies."""
+# --- stage 3: requirements (rule 3 third sentence, rule 4 with sets) ------------------------
+
+def holds(dep_key, v, wanted):
+    return v is not None and inside(dep_key[0], order(dep_key[0], v), [wanted])
+
+
+class _Plan3:
+    """A plan under construction with stage-3 rule 3 (requirements) and slot counting."""
+
+    def __init__(self, day, slots, deployments, releases, advisories, exposures, requires):
+        self.day, self.slots = day, slots
+        self.deps = {d["deployment_id"]: d for d in deployments}
+        self.rel = _Releases(releases)
+        self.advisories, self.exposures = advisories, exposures
+        self.req = {}
+        for key, lst in (requires or {}).items():
+            eco = key[0]
+            m = {}
+            for text, reqs in lst:
+                try:
+                    m[order(eco, text)] = [((eco, r["package"]), r["range"]) for r in reqs]
+                except (ValueError, KeyError, TypeError):
+                    continue
+            self.req[key] = m
+        self.plan, self.done, self.groups, self.taken = [], set(), set(), 0
+        self.moved = {}
+
+    def needs(self, key, v):
+        m = self.req.get(key)
+        if not m:
+            return ()
+        return m.get(order(key[0], v), ())
+
+    def allowed(self, dep_id):
+        dep = self.deps.get(dep_id)
+        return dep is not None and allowed_today(dep, self.day)
+
+    def cost(self, extra):
+        c, seen = 0, set()
+        for key, v in extra.items():
+            if key[0] == "plain":
+                c += 1
+            else:
+                g = (key, order(key[0], v))
+                if g not in self.groups and g not in seen:
+                    seen.add(g)
+                    c += 1
+        return c
+
+    def broken(self, dep_id, extra):
+        running = dict(self.deps[dep_id]["packages"])
+        moved = set()
+        for key, v in self.moved.get(dep_id, {}).items():
+            running[key] = v
+            moved.add(key)
+        for key, v in extra.items():
+            running[key] = v
+            moved.add(key)
+        for key, v in running.items():
+            for dep_key, wanted in self.needs(key, v):
+                if (key in moved or dep_key in moved) and \
+                        not holds(dep_key, running.get(dep_key), wanted):
+                    return key, dep_key, wanted
+        return None
+
+    def fits(self, dep_id, extra):
+        return self.taken + self.cost(extra) <= self.slots and self.broken(dep_id, extra) is None
+
+    def add(self, dep_id, extra):
+        self.taken += self.cost(extra)
+        for key, v in sorted(extra.items()):
+            if key[0] != "plain":
+                self.groups.add((key, order(key[0], v)))
+            self.done.add((dep_id, key))
+            self.moved.setdefault(dep_id, {})[key] = v
+            self.plan.append({"deployment_id": dep_id, "ecosystem": key[0], "package": key[1],
+                              "version": v})
+
+    def newer(self, dep_id, key):
+        running = self.deps[dep_id]["packages"]
+        if (dep_id, key) in self.done or key not in running:
+            return []
+        return [v for _, v in self.rel.newer(key, running[key])]
+
+    def closers(self, dep_id, adv_id):
+        adv = self.advisories[adv_id]
+        key = (adv["ecosystem"], adv["package"])
+        running = self.deps[dep_id]["packages"].get(key)
+        if running is None:
+            return key, []
+        return key, [v for vk, v in self.rel.newer(key, running)
+                     if not inside(key[0], vk, adv["ranges"])]
+
+    def find_set(self, dep_id, key, targets, limit=None):
+        """A set of upgrades of dep_id (key -> version) that rule 3 lets join the plan and
+        that moves `key` to one of `targets`; mirrors the simulator's exact search."""
+        seen = set()
+
+        def search(chosen):
+            fz = frozenset(chosen.items())
+            if fz in seen:
+                return None
+            seen.add(fz)
+            if limit is not None and len(chosen) > limit:
+                return None
+            if self.taken + self.cost(chosen) > self.slots:
+                return None
+            problem = self.broken(dep_id, chosen)
+            if problem is None:
+                return dict(chosen)
+            holder, dep_key, wanted = problem
+            options = [(dep_key, v) for v in self.newer(dep_id, dep_key)
+                       if dep_key not in chosen and holds(dep_key, v, wanted)]
+            options += [(holder, v) for v in self.newer(dep_id, holder) if holder not in chosen]
+            for package, v in options:
+                found = search({**chosen, package: v})
+                if found:
+                    return found
+            return None
+
+        for v in targets:
+            found = search({key: v})
+            if found:
+                return found
+        return None
+
+    def fewest_set(self, dep_id, key, targets):
+        n = len(self.deps[dep_id]["packages"])
+        for limit in range(1, n + 1):
+            found = self.find_set(dep_id, key, targets, limit)
+            if found:
+                return found
+        return None
+
+    def listed(self):
+        out = []
+        for (dep_id, adv_id), e in self.exposures.items():
+            if not self.allowed(dep_id) or adv_id not in self.advisories:
+                continue
+            key, closers = self.closers(dep_id, adv_id)
+            if not closers:
+                continue
+            adv = self.advisories[adv_id]
+            w = weight_on(self.deps[dep_id]["criticality"], adv["severity"],
+                          adv.get("exploited_day"), e["fix_by"], self.day)
+            out.append((-w, dep_id, adv_id, key, closers))
+        out.sort(key=lambda x: (x[0], x[1], x[2]))
+        return out
+
+    def reference_fill(self):
+        listed = self.listed()
+        while True:
+            added = False
+            for _, dep_id, adv_id, key, closers in listed:
+                if (dep_id, key) in self.done:
+                    continue
+                for v in closers:
+                    if self.fits(dep_id, {key: v}):
+                        self.add(dep_id, {key: v})
+                        added = True
+                        break
+            if added:
+                continue
+            found = False
+            for _, dep_id, adv_id, key, closers in listed:
+                if (dep_id, key) in self.done:
+                    continue
+                s = self.fewest_set(dep_id, key, closers)
+                if s:
+                    self.add(dep_id, s)
+                    found = True
+                    break
+            if not found:
+                return self.plan
+
+
+def plan3(day, slots, deployments, releases, advisories, exposures, requires, policy):
+    p = _Plan3(day, slots, deployments, releases, advisories, exposures, requires)
+    if policy != "reference":
+        proposal = greedy_plan(day, slots, deployments, releases, advisories, exposures)
+        for u in proposal:
+            key = (u["ecosystem"], u["package"])
+            if (u["deployment_id"], key) in p.done:
+                continue
+            extra = {key: u["version"]}
+            if p.fits(u["deployment_id"], extra):
+                p.add(u["deployment_id"], extra)
+    return p.reference_fill()
+
+
+def make_plan(day, slots, deployments, releases, advisories, exposures, requires=None):
+    """The day's upgrades (stage 3). PLAN_POLICY=reference: the stage-3 starting policy.
+    Default: the stage-2 greedy proposal, each upgrade kept only where rule 3 allows it, then
+    the starting policy's walks and sets fill what is left (rule 4)."""
     policy = os.environ.get("PLAN_POLICY", "greedy").strip().lower()
     if policy == "reference":
-        return reference_plan(day, slots, deployments, releases, advisories, exposures)
+        return plan3(day, slots, deployments, releases, advisories, exposures, requires,
+                     "reference")
     try:
-        return greedy_plan(day, slots, deployments, releases, advisories, exposures)
+        return plan3(day, slots, deployments, releases, advisories, exposures, requires,
+                     "greedy")
     except Exception:  # pylint: disable=broad-except
-        return reference_plan(day, slots, deployments, releases, advisories, exposures)
+        return plan3(day, slots, deployments, releases, advisories, exposures, requires,
+                     "reference")

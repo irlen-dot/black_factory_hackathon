@@ -1,4 +1,4 @@
-# Exposure — stage 2: how to run
+# Exposure — stage 3: how to run
 
 The service is `app.py` (Python 3.12 standard library only), with the planner in `planner.py`,
 version grammar and order per ecosystem in `versions.py`, and the operations dashboard in
@@ -7,10 +7,10 @@ It needs no packages, no setup and no network at run time.
 
 ## With Docker
 
-From this folder (`stage-2/`):
+From this folder (`stage-3/`):
 
 ```sh
-docker build -t exposure-stage2 . && docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/data exposure-stage2
+docker build -t exposure-stage3 . && docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/data exposure-stage3
 ```
 
 - `PORT` (default `8080`) is the port the service listens on inside the container.
@@ -23,7 +23,7 @@ docker build -t exposure-stage2 . && docker run --rm -e PORT=8080 -p 8080:8080 -
 ## Without Docker
 
 ```sh
-cd stage-2
+cd stage-3
 PORT=8080 python app.py
 ```
 
