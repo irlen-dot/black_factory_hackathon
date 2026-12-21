@@ -1,62 +1,41 @@
-"""Exposure stage 1 planner: which upgrades go on a day's plan (spec §1 rules 3-4, §10, §14).
+"""Exposure stage 2 planner: which upgrades go on a day's plan.
 
-Pure, deterministic, stdlib only. Interface (fixed with app.py):
+Pure, deterministic, stdlib only (plus versions.py). Interface (fixed with app.py):
 
     make_plan(day, slots, deployments, releases, advisories, exposures) -> list[dict]
 
-- deployments: [{"deployment_id", "criticality", "windows", "packages": {package: version}}],
-  values current on `day`.
-- releases: {package: [version, ...]} every released version, any order.
-- advisories: {advisory_id: {"package", "ranges", "severity", "likelihood", "exploited_day"}}.
-- exposures: {(deployment_id, advisory_id): {"package", "version", "opened_day", "fix_by"}},
-  the open ones.
+- deployments: [{"deployment_id", "criticality", "windows", "frozen": bool,
+                 "packages": {(ecosystem, package): version_text}}], values current on `day`.
+- releases: {(ecosystem, package): [version text as released, ...]}, yanked ones removed.
+- advisories: {advisory_id: {"ecosystem", "package", "ranges", "severity", "likelihood",
+               "exploited_day"}}.
+- exposures: {(deployment_id, advisory_id): {"ecosystem", "package", "version", "opened_day",
+              "fix_by"}}, the open ones.
 
-Returns [{"deployment_id", "package", "version"}].
+Returns [{"deployment_id", "ecosystem", "package", "version"}], `version` as released.
+
+Slots (stage 2, "Plans"): each `plain` upgrade takes a slot; the upgrades of one package of
+another ecosystem to the same version take one slot together.
 
 Policies (env PLAN_POLICY):
-- "reference": exactly the §14 starting policy.
-- default ("greedy"): per (deployment, package), the newer released version that removes the
-               most weight today (counting exposures it would open), newest among equals; ranked
-               by that gain. Measured on world_1 seeds 1-3: about half the reference's loss.
-- "horizon":   experimental, measured worse than greedy: as greedy, but the gain counts the weight saved until the deployment's
-               next window (the earliest day the upgrade could otherwise be made), including
-               exposures turning overdue in between.
-
-Every policy fills the plan until it has `slots` upgrades or no allowed upgrade would close an
-open exposure (rule 4).
+- "reference": exactly the stage-2 starting policy.
+- default ("greedy"): per (deployment, package) the newer release that removes the most weight
+  today (counting exposures it would open), newest among equals. Plain pairs and non-plain
+  groups (package, version) are ranked by the weight they remove per slot; once slots are
+  used, further deployments join versions already on the plan for free when that helps.
+Both fill until the slots are used or no allowed upgrade would close an open exposure.
 """
 from __future__ import annotations
 
 import os
 
+from versions import order
+
 EXPLOITED = 10
 OVERDUE = 5
-_VCACHE: dict = {}
 
 
-def vkey(text: str) -> tuple:
-    """A version as a tuple of ints (spec §3); versions here were validated by the service."""
-    got = _VCACHE.get(text)
-    if got is None:
-        a, b, c = text.split(".")
-        got = (int(a), int(b), int(c))
-        if len(_VCACHE) > 200000:
-            _VCACHE.clear()
-        _VCACHE[text] = got
-    return got
-
-
-def inside(vk: tuple, ranges: list) -> bool:
-    """Whether version key `vk` lies inside any range (spec §3)."""
-    for r in ranges:
-        lo, hi = r.get("introduced"), r.get("fixed")
-        if (lo is None or vk >= vkey(lo)) and (hi is None or vk < vkey(hi)):
-            return True
-    return False
-
-
-def weight_on(criticality: int, severity: int, exploited_day, fix_by: int, d: int) -> int:
-    """An open exposure's weight on day `d` (spec §11)."""
+def weight_on(criticality, severity, exploited_day, fix_by, d):
     w = criticality * severity
     if exploited_day is not None and exploited_day <= d:
         w *= EXPLOITED
@@ -65,8 +44,7 @@ def weight_on(criticality: int, severity: int, exploited_day, fix_by: int, d: in
     return w
 
 
-def band(severity: int) -> int:
-    """Days to fix for a severity (spec §9)."""
+def band(severity):
     if severity >= 90:
         return 7
     if severity >= 70:
@@ -76,177 +54,198 @@ def band(severity: int) -> int:
     return 180
 
 
-def windowed(dep: dict, day: int) -> bool:
-    return (day % 7) in dep["windows"]
+def inside(eco, vk, ranges):
+    for r in ranges:
+        lo, hi = r.get("introduced"), r.get("fixed")
+        if (lo is None or vk >= order(eco, lo)) and (hi is None or vk < order(eco, hi)):
+            return True
+    return False
 
 
-def next_gap(windows, day: int) -> int:
-    """Days from `day` to the next later day in `windows` (1..7)."""
-    for k in range(1, 8):
-        if (day + k) % 7 in windows:
-            return k
-    return 7
+def allowed_today(dep, day):
+    return (day % 7) in dep["windows"] and not dep.get("frozen")
 
 
-def _index(deployments, exposures):
-    by_dep: dict = {}
-    for (dep_id, adv_id), e in exposures.items():
-        by_dep.setdefault(dep_id, []).append((adv_id, e))
-    return by_dep
+class _Releases:
+    def __init__(self, releases):
+        self.releases = releases
+        self.cache = {}
+
+    def sorted(self, key):
+        got = self.cache.get(key)
+        if got is None:
+            eco = key[0]
+            got = sorted(((order(eco, v), v) for v in set(self.releases.get(key, ()))),
+                         key=lambda x: x[0])
+            self.cache[key] = got
+        return got
+
+    def newer(self, key, running):
+        eco = key[0]
+        rk = order(eco, running)
+        return [(vk, v) for vk, v in self.sorted(key) if rk < vk]
 
 
-def _sorted_releases(releases, package, cache):
-    got = cache.get(package)
-    if got is None:
-        got = sorted((vkey(v), v) for v in set(releases.get(package, ())))
-        cache[package] = got
-    return got
-
-
-def _newer(rels, running_key):
-    """Released versions newer than `running_key`, oldest first."""
-    # binary search
-    lo, hi = 0, len(rels)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if rels[mid][0] <= running_key:
-            lo = mid + 1
-        else:
-            hi = mid
-    return rels[lo:]
-
-
-# --- reference policy (§14) ------------------------------------------------------------------
+# --- reference policy (stage 2, "A starting policy") -----------------------------------------
 
 def reference_plan(day, slots, deployments, releases, advisories, exposures):
-    if slots <= 0:
-        return []
     deps = {d["deployment_id"]: d for d in deployments}
-    rel_cache: dict = {}
+    rel = _Releases(releases)
     listed = []
     for (dep_id, adv_id), e in exposures.items():
         dep = deps.get(dep_id)
         adv = advisories.get(adv_id)
-        if dep is None or adv is None or not windowed(dep, day):
+        if dep is None or adv is None or not allowed_today(dep, day):
             continue
-        package = adv["package"]
-        running = dep["packages"].get(package)
+        key = (adv["ecosystem"], adv["package"])
+        running = dep["packages"].get(key)
         if running is None:
             continue
-        rels = _sorted_releases(releases, package, rel_cache)
-        target = None
-        for vk, v in _newer(rels, vkey(running)):
-            if not inside(vk, adv["ranges"]):
-                target = v
-                break
-        if target is None:
+        closers = [(vk, v) for vk, v in rel.newer(key, running)
+                   if not inside(key[0], vk, adv["ranges"])]
+        if not closers:
             continue
         w = weight_on(dep["criticality"], adv["severity"], adv.get("exploited_day"),
                       e["fix_by"], day)
-        listed.append((-w, dep_id, adv_id, package, target))
+        listed.append((-w, dep_id, adv_id, key, closers))
     listed.sort(key=lambda x: (x[0], x[1], x[2]))
-    plan, done = [], set()
-    for _, dep_id, _, package, target in listed:
-        if len(plan) >= slots:
-            break
-        if (dep_id, package) in done:
+    plan, done, groups, taken = [], set(), set(), 0
+    for _, dep_id, _, key, closers in listed:
+        if (dep_id, key) in done:
             continue
-        done.add((dep_id, package))
-        plan.append({"deployment_id": dep_id, "package": package, "version": target})
+        for vk, v in closers:              # oldest first
+            if key[0] == "plain":
+                cost = 1
+            else:
+                cost = 0 if (key, vk) in groups else 1
+            if taken + cost <= slots:
+                taken += cost
+                if key[0] != "plain":
+                    groups.add((key, vk))
+                done.add((dep_id, key))
+                plan.append({"deployment_id": dep_id, "ecosystem": key[0],
+                             "package": key[1], "version": v})
+                break
     return plan
 
 
-# --- improved policies -----------------------------------------------------------------------
+# --- improved policy --------------------------------------------------------------------------
 
-def _cost(crit, sev, exploited_day, fix_by, day, horizon):
-    """Weight summed over days day .. day+horizon-1."""
-    if horizon == 1:
-        return weight_on(crit, sev, exploited_day, fix_by, day)
-    return sum(weight_on(crit, sev, exploited_day, fix_by, t) for t in range(day, day + horizon))
-
-
-def gain_plan(day, slots, deployments, releases, advisories, exposures, use_horizon=True):
-    if slots <= 0:
-        return []
-    by_dep = _index(deployments, exposures)
-    by_pkg: dict = {}
+def greedy_plan(day, slots, deployments, releases, advisories, exposures):
+    rel = _Releases(releases)
+    by_pkg = {}
     for adv_id, adv in advisories.items():
-        by_pkg.setdefault(adv["package"], []).append(adv_id)
-    rel_cache: dict = {}
-    cover_cache: dict = {}   # (package, version) -> advisory ids covering it
+        by_pkg.setdefault((adv["ecosystem"], adv["package"]), []).append(adv_id)
+    by_dep = {}
+    for (dep_id, adv_id), e in exposures.items():
+        by_dep.setdefault(dep_id, []).append(adv_id)
+    cover_cache = {}
 
-    def covering(package, vk, v):
-        key = (package, v)
-        got = cover_cache.get(key)
+    def covering(key, vk, v):
+        ck = (key, v)
+        got = cover_cache.get(ck)
         if got is None:
-            got = frozenset(a for a in by_pkg.get(package, ())
-                            if inside(vk, advisories[a]["ranges"]))
-            cover_cache[key] = got
+            got = frozenset(a for a in by_pkg.get(key, ())
+                            if inside(key[0], vk, advisories[a]["ranges"]))
+            cover_cache[ck] = got
         return got
 
-    candidates = []
+    # pair -> {"best": (gain, vk, v), "gains": {vk: (gain, v)}}
+    pairs = {}
     for dep in deployments:
         dep_id = dep["deployment_id"]
         held = by_dep.get(dep_id)
-        if not held or not windowed(dep, day):
+        if not held or not allowed_today(dep, day):
             continue
         crit = dep["criticality"]
-        horizon = next_gap(dep["windows"], day) if use_horizon else 1
-        per_pkg: dict = {}
-        for adv_id, e in held:
+        per_pkg = {}
+        for adv_id in held:
             adv = advisories.get(adv_id)
             if adv is None:
                 continue
-            per_pkg.setdefault(adv["package"], {})[adv_id] = e
-        for package, open_here in per_pkg.items():
-            running = dep["packages"].get(package)
+            per_pkg.setdefault((adv["ecosystem"], adv["package"]), []).append(adv_id)
+        for key, open_ids in per_pkg.items():
+            running = dep["packages"].get(key)
             if running is None:
                 continue
-            newer = _newer(_sorted_releases(releases, package, rel_cache), vkey(running))
+            newer = rel.newer(key, running)
             if not newer:
                 continue
-            # rule 4 eligibility: some newer version closes some open exposure here
-            closable = False
-            best = None
             open_cost = {}
-            for adv_id, e in open_here.items():
+            for adv_id in open_ids:
                 adv = advisories[adv_id]
-                open_cost[adv_id] = _cost(crit, adv["severity"], adv.get("exploited_day"),
-                                          e["fix_by"], day, horizon)
+                open_cost[adv_id] = weight_on(crit, adv["severity"], adv.get("exploited_day"),
+                                              exposures[(dep_id, adv_id)]["fix_by"], day)
+            open_set = set(open_ids)
+            gains, best, closable = {}, None, False
             for vk, v in newer:
-                cov = covering(package, vk, v)
+                cov = covering(key, vk, v)
                 g = 0
-                closes = False
                 for adv_id, c in open_cost.items():
                     if adv_id not in cov:
                         g += c
-                        closes = True
+                        closable = True
                 for adv_id in cov:
-                    if adv_id not in open_here:
+                    if adv_id not in open_set:
                         adv = advisories[adv_id]
-                        g -= _cost(crit, adv["severity"], adv.get("exploited_day"),
-                                   day + band(adv["severity"]), day, horizon)
-                if closes:
-                    closable = True
-                # newest among equal gains (iterating oldest -> newest, so >=)
+                        g -= weight_on(crit, adv["severity"], adv.get("exploited_day"),
+                                       day + band(adv["severity"]), day)
+                gains[vk] = (g, v)
                 if best is None or g >= best[0]:
-                    best = (g, v)
-            if closable and best is not None:
-                candidates.append((-best[0], dep_id, package, best[1]))
-    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
-    return [{"deployment_id": d, "package": p, "version": v}
-            for _, d, p, v in candidates[:slots]]
+                    best = (g, vk, v)
+            if closable:
+                pairs[(dep_id, key)] = {"best": best, "gains": gains}
+
+    # items: plain pairs (one slot each) and non-plain groups (package, version) of the pairs
+    # that prefer that version
+    items = []
+    groups = {}
+    for (dep_id, key), info in pairs.items():
+        g, vk, v = info["best"]
+        if key[0] == "plain":
+            items.append((-g, 0, dep_id, key, vk, v, [(dep_id, g, v)]))
+        else:
+            groups.setdefault((key, vk), []).append((dep_id, g, v))
+    for (key, vk), members in groups.items():
+        total = sum(g for _, g, _ in members)
+        members.sort(key=lambda m: m[0])
+        items.append((-total, 1, members[0][0], key, vk, members[0][2], members))
+    items.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+
+    plan, done, opened, taken = [], set(), {}, 0
+    for _, _, _, key, vk, v, members in items:
+        if taken >= slots:
+            break
+        taken += 1
+        if key[0] != "plain":
+            opened[(key, vk)] = v
+        for dep_id, _, mv in members:
+            done.add((dep_id, key))
+            plan.append({"deployment_id": dep_id, "ecosystem": key[0], "package": key[1],
+                         "version": mv})
+    # free riders: unplanned pairs join a version already on the plan when it removes weight
+    if opened:
+        for (dep_id, key), info in sorted(pairs.items()):
+            if (dep_id, key) in done or key[0] == "plain":
+                continue
+            choice = None
+            for vk, (g, v) in info["gains"].items():
+                if (key, vk) in opened and g > 0 and (choice is None or g > choice[0]
+                                                       or (g == choice[0] and vk > choice[1])):
+                    choice = (g, vk, v)
+            if choice is not None:
+                done.add((dep_id, key))
+                plan.append({"deployment_id": dep_id, "ecosystem": key[0], "package": key[1],
+                             "version": opened[(key, choice[1])]})
+    return plan
 
 
 def make_plan(day, slots, deployments, releases, advisories, exposures):
-    """The day's upgrades (spec §10). See the module docstring for the policies."""
+    """The day's upgrades (stage 2). See the module docstring for the policies."""
     policy = os.environ.get("PLAN_POLICY", "greedy").strip().lower()
     if policy == "reference":
         return reference_plan(day, slots, deployments, releases, advisories, exposures)
     try:
-        if policy == "horizon":
-            return gain_plan(day, slots, deployments, releases, advisories, exposures, True)
-        return gain_plan(day, slots, deployments, releases, advisories, exposures, False)
+        return greedy_plan(day, slots, deployments, releases, advisories, exposures)
     except Exception:  # pylint: disable=broad-except
-        # the improved path failed: fall back to the reference behaviour
         return reference_plan(day, slots, deployments, releases, advisories, exposures)
