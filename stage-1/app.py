@@ -119,6 +119,15 @@ def fix_window(sev):
     return 180
 
 
+def jline(obj):
+    return json.dumps(obj, separators=(",", ":")).encode("utf-8")
+
+
+class RawJSON:
+    def __init__(self, data):
+        self.data = data
+
+
 def canon(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
@@ -221,9 +230,25 @@ class State:
         self.day = 0
         self.idem = {}           # (caller, key) -> (path, canon body, status, response)
         self.journal = []
+        self.lines = []          # serialized journal entries (bytes, no newline)
+        self.reset_line = jline(None)
+        self.hasher = hashlib.sha256(self.reset_line + b"\n")
+
+    def start_record(self, reset):
+        self.reset_line = jline(reset)
+        self.hasher = hashlib.sha256(self.reset_line + b"\n")
+
+    def record(self, entry, line=None):
+        if line is None:
+            line = jline(entry)
+        self.journal.append(entry)
+        self.lines.append(line)
+        self.hasher.update(line + b"\n")
+        return line
 
     def apply_reset(self, body):
         self.reset_body = body
+        self.start_record(body)
         for t in body["teams"]:
             self.teams[t["team_id"]] = {"team_id": t["team_id"]}
             self._set_token("team:" + t["team_id"], t["token"])
@@ -576,10 +601,10 @@ class Service:
             return
         self.state = build_state(lines[0].get("reset"), lines[1:])
 
-    def _append(self, entry):
+    def _append_line(self, line):
         if self.fh is None:
             self.fh = open(self.path, "ab")
-        self.fh.write((json.dumps(entry, separators=(",", ":")) + "\n").encode("utf-8"))
+        self.fh.write(line + b"\n")
         self.fh.flush()
         os.fsync(self.fh.fileno())
 
@@ -614,17 +639,19 @@ class Service:
 
     def export(self):
         st = self.state
-        core = {"reset": st.reset_body, "journal": st.journal}
-        doc = {"format": FORMAT, "reset": st.reset_body, "journal": st.journal,
-               "digest": hashlib.sha256(canon(core).encode()).hexdigest()}
-        return doc
+        digest = st.hasher.copy().hexdigest()
+        return RawJSON(b"".join((b'{"format":"', FORMAT.encode(), b'","digest":"',
+                                 digest.encode(), b'","reset":', st.reset_line,
+                                 b',"journal":[', b",".join(st.lines), b"]}")))
 
     def import_(self, doc):
         if not isinstance(doc, dict) or set(doc) != {"format", "reset", "journal", "digest"} \
                 or doc["format"] != FORMAT or not isinstance(doc["journal"], list):
             raise bad("not an export of this service")
-        core = {"reset": doc["reset"], "journal": doc["journal"]}
-        if hashlib.sha256(canon(core).encode()).hexdigest() != doc["digest"]:
+        h = hashlib.sha256(jline(doc["reset"]) + b"\n")
+        for e in doc["journal"]:
+            h.update(jline(e) + b"\n")
+        if h.hexdigest() != doc["digest"]:
             raise bad("digest mismatch")
         try:
             st = build_state(doc["reset"], doc["journal"], strict=True)
@@ -652,8 +679,9 @@ class Service:
             status, resp = e.status, err_body(e.code, e.message)
         entry = {"caller": caller, "kind": kind, "pid": pid, "path": path, "key": key,
                  "body": body, "status": status, "response": resp}
-        self._append(entry)
-        st.journal.append(entry)
+        line = jline(entry)
+        self._append_line(line)
+        st.record(entry, line)
         st.idem[ck] = (path, cb, status, resp)
         return status, resp
 
@@ -685,7 +713,7 @@ def build_state(reset, entries, strict=False):
             except ApiError as x:
                 if x.status != status:
                     raise bad("journal does not replay")
-        st.journal.append(e)
+        st.record(e)
         st.idem[(e["caller"], e["key"])] = (e["path"], canon(e["body"]), status, resp)
     return st
 
@@ -706,7 +734,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def send_json(self, status, obj=None):
-        data = b"" if obj is None else json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        if obj is None:
+            data = b""
+        elif isinstance(obj, RawJSON):
+            data = obj.data
+        else:
+            data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         if obj is not None:
             self.send_header("Content-Type", "application/json")
