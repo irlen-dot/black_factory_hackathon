@@ -15,6 +15,7 @@ without further human input.
 | `room.json` | The whole room, downloaded from Band, unedited |
 | `usage.json` | Tokens per model for the run |
 | `stage-N/` | One complete service per finished stage, each with its own `Dockerfile` and `RUN.md` |
+| `presentation.pdf` | The deck: factory design, cost, a bad result it caught, the stage reached. Added on 22 Dec 2026, after the run |
 
 ## What the run produced
 
@@ -39,8 +40,8 @@ outbound network at run time.
 
 ## What was human and what was not
 
-Human: the four mandates, the one dispatch message at the top of `room.json`, this file
-and `FACTORY.md`. Everything under `stage-N/` and every commit that touches it was made by
+Human: the four mandates, the one dispatch message at the top of `room.json`, this file,
+`FACTORY.md` and `presentation.pdf`. Everything under `stage-N/` and every commit that touches it was made by
 the seats.
 
 ## Planning material the seats never saw
